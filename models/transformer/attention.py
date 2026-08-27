@@ -7,6 +7,7 @@
 #   Attribute names mirror diffusers Attention exactly for state_dict key parity.
 #
 # Supported configurations:
+#   dedicated text cross-attention               - current Diffusers layout
 #   single-block (pre_only=True,  added_kv=False) — SingleTransformerBlock
 #   dual-block   (pre_only=False, added_kv=True)  — TransformerBlock
 #
@@ -74,6 +75,120 @@ def _get_default_ops():
         import comfy.ops
         _DEFAULT_OPS = comfy.ops.disable_weight_init
     return _DEFAULT_OPS
+
+
+# ---------------------------------------------------------------------------
+# MotifVideoCrossAttention
+# ---------------------------------------------------------------------------
+
+
+class MotifVideoCrossAttention(nn.Module):
+    """Ops-aware text cross-attention matching the current Diffusers layout.
+
+    Keeping a dedicated module preserves every ``cross_attn.*`` checkpoint
+    weight. This matters for fine-tuned checkpoints where cross-attention K/V
+    weights may no longer equal the self-attention weights they originated
+    from.
+    """
+
+    def __init__(
+        self,
+        num_attention_heads: int,
+        attention_head_dim: int,
+        *,
+        qk_norm: str | None = "rms_norm",
+        eps: float = 1e-6,
+        dropout: float = 0.0,
+        bias: bool = True,
+        dtype=None,
+        device=None,
+        operations=None,
+    ):
+        super().__init__()
+
+        ops = operations or _get_default_ops()
+        hidden_size = num_attention_heads * attention_head_dim
+        self.heads = num_attention_heads
+
+        self.to_q = ops.Linear(
+            hidden_size, hidden_size, bias=bias, dtype=dtype, device=device
+        )
+        self.to_k = ops.Linear(
+            hidden_size, hidden_size, bias=bias, dtype=dtype, device=device
+        )
+        self.to_v = ops.Linear(
+            hidden_size, hidden_size, bias=bias, dtype=dtype, device=device
+        )
+
+        if qk_norm == "rms_norm":
+            self.norm_q = ops.RMSNorm(
+                attention_head_dim, eps=eps, dtype=dtype, device=device
+            )
+            self.norm_k = ops.RMSNorm(
+                attention_head_dim, eps=eps, dtype=dtype, device=device
+            )
+        elif qk_norm == "layer_norm":
+            self.norm_q = ops.LayerNorm(
+                attention_head_dim, eps=eps, dtype=dtype, device=device
+            )
+            self.norm_k = ops.LayerNorm(
+                attention_head_dim, eps=eps, dtype=dtype, device=device
+            )
+        elif qk_norm is None:
+            self.norm_q = None
+            self.norm_k = None
+        else:
+            raise ValueError(
+                f"MotifVideoCrossAttention: qk_norm={qk_norm!r} is not supported. "
+                "Use 'rms_norm', 'layer_norm', or None."
+            )
+
+        self.to_out = nn.ModuleList(
+            [
+                ops.Linear(
+                    hidden_size,
+                    hidden_size,
+                    bias=bias,
+                    dtype=dtype,
+                    device=device,
+                ),
+                nn.Dropout(dropout),
+            ]
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        image_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        query = self.to_q(hidden_states)
+        key = self.to_k(encoder_hidden_states)
+        value = self.to_v(encoder_hidden_states)
+
+        query = query.unflatten(2, (self.heads, -1)).transpose(1, 2)
+        key = key.unflatten(2, (self.heads, -1)).transpose(1, 2)
+        value = value.unflatten(2, (self.heads, -1)).transpose(1, 2)
+
+        if self.norm_q is not None:
+            query = self.norm_q(query)
+        if self.norm_k is not None:
+            key = self.norm_k(key)
+        if image_rotary_emb is not None:
+            query = apply_rotary_emb(query, image_rotary_emb)
+
+        hidden_states = optimized_attention(
+            query,
+            key,
+            value,
+            self.heads,
+            skip_reshape=True,
+            mask=attention_mask,
+        )
+        hidden_states = hidden_states.to(query.dtype)
+        hidden_states = self.to_out[0](hidden_states)
+        return self.to_out[1](hidden_states)
 
 
 # ---------------------------------------------------------------------------

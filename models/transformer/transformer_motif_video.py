@@ -37,7 +37,7 @@ except ImportError:
     TransformerBlockRegistry = None
     TransformerBlockMetadata = None
 
-from .attention import MotifVideoAttention
+from .attention import MotifVideoAttention, MotifVideoCrossAttention
 from .tread_mixin import is_tread_end, is_tread_start
 from .ops_primitives import (
     AdaLayerNormContinuous,
@@ -60,6 +60,7 @@ apply_fsdp_patches()
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
 NUM_TRAIN_TIMESTEPS = 1000
+_CROSS_ATTENTION_LAYOUTS = {"legacy", "dedicated"}
 
 
 class MotifVideoPatchEmbed(nn.Module):
@@ -486,6 +487,7 @@ class MotifVideoSingleTransformerBlock(nn.Module):
         qk_norm: str = "rms_norm",
         norm_type: str = "layer_norm",
         enable_text_cross_attention: bool = False,
+        cross_attention_layout: str = "legacy",
         dtype=None,
         device=None,
         operations=None,
@@ -511,8 +513,26 @@ class MotifVideoSingleTransformerBlock(nn.Module):
             operations=ops,
         )
 
+        if cross_attention_layout not in _CROSS_ATTENTION_LAYOUTS:
+            raise ValueError(
+                f"Unsupported cross_attention_layout={cross_attention_layout!r}; "
+                f"expected one of {sorted(_CROSS_ATTENTION_LAYOUTS)}"
+            )
+
         self.enable_text_cross_attention = enable_text_cross_attention
-        if enable_text_cross_attention:
+        self.cross_attention_layout = cross_attention_layout
+        self.cross_attn = None
+        if enable_text_cross_attention and cross_attention_layout == "dedicated":
+            self.cross_attn = MotifVideoCrossAttention(
+                num_attention_heads,
+                attention_head_dim,
+                qk_norm=qk_norm,
+                eps=1e-6,
+                operations=ops,
+                dtype=dtype,
+                device=device,
+            )
+        if enable_text_cross_attention and cross_attention_layout == "legacy":
             self.cross_attn_query_proj = ops.Linear(hidden_size, hidden_size, dtype=dtype, device=device)
             self.cross_attn_query_norm = ops.LayerNorm(hidden_size, eps=1e-6, dtype=dtype, device=device)
             self.cross_attn_out_proj = ops.Linear(hidden_size, hidden_size, dtype=dtype, device=device)
@@ -563,23 +583,34 @@ class MotifVideoSingleTransformerBlock(nn.Module):
             image_rotary_emb=image_rotary_emb,
         )
 
-        # Text cross-attention: Q=proj(attn_output), K/V=normed text, reuse self.attn weights
+        # Text cross-attention. Dedicated Diffusers and legacy shared-weight layouts are supported.
         if self.enable_text_cross_attention:
             txt_kv = norm_encoder_hidden_states[:, image_embed_seq_len:, :]
             text_mask = None
             if encoder_attention_mask is not None:
                 text_mask = encoder_attention_mask[:, image_embed_seq_len:]
                 text_mask = text_mask.unsqueeze(1).unsqueeze(1).to(torch.bool)  # [B, 1, 1, L_txt]
-            cross_q = self.cross_attn_query_norm(self.cross_attn_query_proj(attn_output))
-            cross_output, _ = self.attn(
-                hidden_states=cross_q,
-                query_input=cross_q,
-                key_input=txt_kv,
-                value_input=txt_kv,
-                attention_mask=text_mask,
-                image_rotary_emb=image_rotary_emb,
-            )
-            attn_output = attn_output + self.cross_attn_out_proj(cross_output)
+            if self.cross_attn is not None:
+                cross_output = self.cross_attn(
+                    hidden_states=attn_output,
+                    encoder_hidden_states=txt_kv,
+                    attention_mask=text_mask,
+                    image_rotary_emb=image_rotary_emb,
+                )
+                attn_output = attn_output + cross_output
+            else:
+                cross_q = self.cross_attn_query_norm(
+                    self.cross_attn_query_proj(attn_output)
+                )
+                cross_output, _ = self.attn(
+                    hidden_states=cross_q,
+                    query_input=cross_q,
+                    key_input=txt_kv,
+                    value_input=txt_kv,
+                    attention_mask=text_mask,
+                    image_rotary_emb=image_rotary_emb,
+                )
+                attn_output = attn_output + self.cross_attn_out_proj(cross_output)
 
         attn_output = torch.cat([attn_output, context_attn_output], dim=1)
 
@@ -604,6 +635,7 @@ class MotifVideoTransformerBlock(nn.Module):
         qk_norm: str = "rms_norm",
         norm_type: str = "layer_norm",
         enable_text_cross_attention: bool = False,
+        cross_attention_layout: str = "legacy",
         dtype=None,
         device=None,
         operations=None,
@@ -631,8 +663,26 @@ class MotifVideoTransformerBlock(nn.Module):
             operations=ops,
         )
 
+        if cross_attention_layout not in _CROSS_ATTENTION_LAYOUTS:
+            raise ValueError(
+                f"Unsupported cross_attention_layout={cross_attention_layout!r}; "
+                f"expected one of {sorted(_CROSS_ATTENTION_LAYOUTS)}"
+            )
+
         self.enable_text_cross_attention = enable_text_cross_attention
-        if enable_text_cross_attention:
+        self.cross_attention_layout = cross_attention_layout
+        self.cross_attn = None
+        if enable_text_cross_attention and cross_attention_layout == "dedicated":
+            self.cross_attn = MotifVideoCrossAttention(
+                num_attention_heads,
+                attention_head_dim,
+                qk_norm=qk_norm,
+                eps=1e-6,
+                operations=ops,
+                dtype=dtype,
+                device=device,
+            )
+        if enable_text_cross_attention and cross_attention_layout == "legacy":
             self.cross_attn_query_proj = ops.Linear(hidden_size, hidden_size, dtype=dtype, device=device)
             self.cross_attn_query_norm = ops.LayerNorm(hidden_size, eps=1e-6, dtype=dtype, device=device)
             self.cross_attn_out_proj = ops.Linear(hidden_size, hidden_size, dtype=dtype, device=device)
@@ -679,23 +729,34 @@ class MotifVideoTransformerBlock(nn.Module):
         # 3. Modulation and residual connection
         hidden_states = hidden_states + attn_output * gate_msa.unsqueeze(1)
 
-        # Text cross-attention: Q=proj(attn_output), K/V=normed text, reuse self.attn weights
+        # Text cross-attention. Dedicated Diffusers and legacy shared-weight layouts are supported.
         if self.enable_text_cross_attention:
             txt_kv = norm_encoder_hidden_states[:, image_embed_seq_len:, :]
             text_mask = None
             if encoder_attention_mask is not None:
                 text_mask = encoder_attention_mask[:, image_embed_seq_len:]
                 text_mask = text_mask.unsqueeze(1).unsqueeze(1).to(torch.bool)  # [B, 1, 1, L_txt]
-            cross_q = self.cross_attn_query_norm(self.cross_attn_query_proj(attn_output))
-            cross_output, _ = self.attn(
-                hidden_states=cross_q,
-                query_input=cross_q,
-                key_input=txt_kv,
-                value_input=txt_kv,
-                attention_mask=text_mask,
-                image_rotary_emb=image_rotary_emb,
-            )
-            hidden_states = hidden_states + self.cross_attn_out_proj(cross_output)
+            if self.cross_attn is not None:
+                cross_output = self.cross_attn(
+                    hidden_states=attn_output,
+                    encoder_hidden_states=txt_kv,
+                    attention_mask=text_mask,
+                    image_rotary_emb=image_rotary_emb,
+                )
+                hidden_states = hidden_states + cross_output
+            else:
+                cross_q = self.cross_attn_query_norm(
+                    self.cross_attn_query_proj(attn_output)
+                )
+                cross_output, _ = self.attn(
+                    hidden_states=cross_q,
+                    query_input=cross_q,
+                    key_input=txt_kv,
+                    value_input=txt_kv,
+                    attention_mask=text_mask,
+                    image_rotary_emb=image_rotary_emb,
+                )
+                hidden_states = hidden_states + self.cross_attn_out_proj(cross_output)
 
         encoder_hidden_states = encoder_hidden_states + context_attn_output * c_gate_msa.unsqueeze(1)
 
@@ -804,6 +865,8 @@ class MotifVideoTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, Fr
         base_latent_size: int | None = None,
         enable_text_cross_attention_dual: bool = False,
         enable_text_cross_attention_single: bool = False,
+        cross_attention_layout_dual: str = "legacy",
+        cross_attention_layout_single: str = "legacy",
         dtype=None,
         device=None,
         operations=None,
@@ -858,6 +921,7 @@ class MotifVideoTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, Fr
                     qk_norm=qk_norm,
                     norm_type=norm_type,
                     enable_text_cross_attention=enable_text_cross_attention_dual,
+                    cross_attention_layout=cross_attention_layout_dual,
                     operations=operations,
                     dtype=dtype,
                     device=device,
@@ -880,6 +944,7 @@ class MotifVideoTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, Fr
                     enable_text_cross_attention=enable_text_cross_attention_single
                     if i < num_encoder_single
                     else False,
+                    cross_attention_layout=cross_attention_layout_single,
                     operations=operations,
                     dtype=dtype,
                     device=device,

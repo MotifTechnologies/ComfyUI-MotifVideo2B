@@ -18,6 +18,7 @@ import torch
 import comfy.supported_models_base as supported_models_base
 import comfy.model_base
 
+from .model_compat import normalize_motif_state_dict
 from .models import MotifVideoModel
 from .models.latent_format import MotifVideoLatent
 
@@ -66,6 +67,9 @@ class MotifVideo19B(supported_models_base.BASE):
     # optimizations=True, ...)` routes every weight through fp8_ops at load
     # time and the forward path stays numerically correct via manual_cast.
     optimizations = {"fp8": True}
+
+    def process_unet_state_dict(self, state_dict):
+        return normalize_motif_state_dict(state_dict)
 
     def model_type(self, state_dict, prefix=""):
         return comfy.model_base.ModelType.FLOW
